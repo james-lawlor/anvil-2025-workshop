@@ -1,0 +1,644 @@
+---
+title: 'Anvil Mini-hack:Reproducibility in Action'
+author: "Allissa Dillman, Saba Nafees, Kate Isaac and Frederick Tan"
+date: "2025-09"
+output: html_document
+---
+
+# Pre-requisites
+
+Use the Start-up script found in the Data tab, under other data there is a workspace option. While creating an RStudio Cloud Environment on AnVIL, paste the path below into the Startup script *Optional box* to install `AnVILGCP`, `vcfR`, and `bcftools`.
+
+```         
+gs://fc-7e522183-41b0-4a9b-8f48-699fe8d114e8/install-conda.sh
+```
+
+# Goal
+
+To explore [MAGE](https://www.internationalgenome.org/data-portal/data-collection/mage_rnaseq), an open-access RNA sequencing dataset of lymphoblastoid cell lines from 731 individuals from the [1000 Genomes Project](https://www.internationalgenome.org/). As part of this exploration, we will attempt to recreate various figures from this [paper](https://pmc.ncbi.nlm.nih.gov/articles/PMC11291278/).
+
+The GitHub repo can be found [here](https://github.com/mccoy-lab/MAGE).
+
+Processed data can be found in Zenodo [here](https://zenodo.org/records/10535719) or in Dropbox [here](#0).
+
+# R Package Setup
+
+First, let's set up our environment with the necessary packages for the analysis.
+
+What is a package?
+
+-   It is a collection of R functions, documentation, and data for a specific purpose
+
+-   It is saved in a directory called the "library"
+
+-   It can be turned on and off because:
+
+    -   More than 20,000 packages would make loading R very slow
+
+    -   Most projects only use a small handful of packages
+
+    -   Helps avoid potential package conflicts
+
+These are the R packages we will be using:
+
+-   [tidyverse](https://www.tidyverse.org/): A collection of packages for data science (including data manipulation and plotting)
+
+-   [vcfR](https://cran.r-project.org/web/packages/vcfR/vignettes/intro_to_vcfR.html): For reading and manipulating vcf files
+
+-   [AnVILGCP](https://www.bioconductor.org/packages/release/bioc/vignettes/AnVILGCP/inst/doc/AnVILGCPIntroduction.html): Provides a set of functions to interact with the Google Cloud Platform (GCP) services on AnVIL
+
+Typically, the first time we work with a new package, we would need to install it using `install.packages("vcfR")`, but that has already been done in this workspace using the startup script, so we only need to "turn on" or load the specific package in our library using the `library` function. We can check which packages have already been installed in our library by navigating to the "Packages" tab in the lower-right panel. If there is a check next to the package name, it indicates that it is on and available for use. If we paste `vcfR` in the package search box, we see it is not turned on yet. Let's go ahead and load our packages:
+
+```{r, warning=FALSE, message=FALSE}
+library(tidyverse)
+library(vcfR)
+library(AnVILGCP) 
+```
+
+# Figure 5C
+
+The first goal is to recreate Figure 5c from the [paper](https://pubmed.ncbi.nlm.nih.gov/39020179/).
+
+The figure caption says:
+
+> Expression of GSTP1, stratified by genotype of rs115070172. Sample sizes describe the number of MAGE samples with each genotype.
+
+On the y-axis, we see the log2 normalized counts for the GSTP1 gene, so we will need an expression counts file. For the x-axis, the data was binned by the genotype for the variant rs115070172, so we will need a genotypes vcf file.
+
+## Importing Expression Counts
+
+First, we need to import the expression data. We can look in either zenodo or dropbox to find an expression.counts.csv file under global_trend_results/global_expression_trends. This data has been preloaded for you into the workspace bucket. We need to copy the expression data from our workspace bucket into our R home folder. We can utilize the avtable function from the AnVILGCP package to work with the primary datasets found within the Data tab in this workspace. Let's grab the information for the "MAGE" data tables.
+
+```{r}
+mage <- avtable( "MAGE" )
+mage
+```
+
+We see there are two files there, counts and samples. The samples table contains all of the meta data for this dataset and we will come back to this in the metadata section. The counts file will contain our expression data and is the first thing we want to import.
+
+```{r}
+gcloud_storage( paste( "cp", mage[1,2], "." ) )
+```
+
+[*Breaking down the code*]{.underline}
+
+`gcloud_storage`: A function from the AnVILGCP package to execute Google Cloud Storage commands
+
+-   `paste()` : Concatenates strings with spaces between them by default
+
+-   `"cp"` : Is the first string (Google Cloud Storage copy command)
+
+-   `mage[1,2]` : Extracts a value from row 1, column 2 of an object called `mage` . Looking at the mage object, this is the location of the counts file.
+
+-   `"."` : Represents the current directory as the destination
+
+Another way to copy the data from the bucket into our R workspace is to go to the Data tab and click on the Expression file. The location path will be there to copy into a gcloud command as a bash script, as seen below, commented out.
+
+```{bash}
+#gcloud storage cp 'gs://fc-8c4a998b-0e6f-4750-b6de-c2d8a2da9d90/expression.counts.csv' .
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `gcloud`: The command-line tool for Google Cloud Platform
+
+-   `storage`: Specifies that you are interacting with a Google Cloud Storage Bucket
+
+-   `cp`: The subcommand copy, used to copy the file
+
+-   `'gs://...':` This is the source file path
+
+-   `.`: Use the current local directory with the original file name
+
+Now that we have the file in our working directory in R we can create an R object from this expression counts file. There are many file formats we can read in to create an R object to using the `read_`\* family of functions, with the \* being the type of file format. This function is found within the [readr](https://readr.tidyverse.org/) package in the tidyverse.
+
+```{r}
+expr_counts <- read_csv( "expression.counts.csv" )
+head(expr_counts)
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `expr_counts`: The data will be stored in the object called expr_counts
+
+-   `read_csv("expression.counts.csv")`: A function used to read in cvs data from the "expression.counts.csv" file
+
+-   `head`: A base R command to look at the first few lines of an object
+
+### Reshaping Expression Data
+
+We see that our counts data is currently structured with the gene ID in the first column, and the remaining columns represent the gene counts for each sample for each of those genes. For most downstream analysis, it would be more useful to have our sample names in the first column and have each gene be in its own column. This way, our variables, or the things we are trying to measure, are one per column, and our samples are one for each row. This is typically referred to as "tidy data".
+
+```{r}
+expr_t <- expr_counts  %>% 
+  column_to_rownames("gene") %>% 
+  t %>% 
+  data.frame() %>% 
+  rownames_to_column("sample_id")
+head(expr_t)
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `expr_t`: The data will be stored in the object called expr_t
+
+-   `%>%` : This is the pipe operator. It passes the data frame on the left (expr_counts) into the function on the right
+
+-   `column_to_rownames("gene")`: Takes the "gene" column and converts it to row names, which will end up as our column names. This function is from the [tibbles](https://tibble.tidyverse.org/index.html) package, which is part of the tidyverse
+
+-   `t`: Transposes the data frame (flips rows and columns). This is a base R function.
+
+    -   Genes (formerly rows) become columns
+
+    -   Samples (formerly columns) become rows
+
+-   `data.frame()` : Converts the transposed matrix back to a data frame. This is a base R function.
+
+-   `rownames_to_column("sample_id")`: Takes the row names (sample names) and converts them to a new column called "sample_id". Row names become regular data in a column
+
+## Importing Metadata
+
+Now that we have our expression counts data in order, let's also create an object for our metadata file. We can look in either Zenodo or Dropbox to find the sample.metadata.MAGE.v1.0.txt file under the sample_library_info directory. This data, like the expression data, has been preloaded into the workspace bucket for you. Recall that the sample metadata was also part of the MAGE table from our expression data ingestion. We need to fetch this data from the bucket, just as we did for the expression data, ensuring that we change our location to the second file in the list.
+
+```{r}
+gcloud_storage( paste( "cp", mage[2,2], "." ) )
+```
+
+With this file loaded into our R workspace, we can now create an R object using the read_tsv function.
+
+```{r}
+metadata <- read_tsv("sample.metadata.MAGE.v1.0.txt")
+head(metadata)
+```
+
+## Joining Counts and Metadata
+
+Now we can combine our cleaned counts table with our metadata file to obtain a single object that contains both expression information and details about each file, including alternate sample names, which will be useful later. For the metadata, note that the sample ID matching the expression counts file can be found in the sample_coriellID.
+
+```{r}
+expr_meta <- inner_join(metadata,expr_t,  by = join_by(sample_coriellID == sample_id))
+head(expr_meta)
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `expr_meta`: The data will be stored in the object called expr_meta
+
+-   `inner_join(metadata,expr_t,  by = join_by(sample_coriellID == sample_id))`: \*\_join is a function from [dplyr](https://dplyr.tidyverse.org/) (a tidyverse package) that combines two data frames
+
+    -   inner_join specifically only keeps rows that have matching values in both data frames, and rows without matches in either data frame are dropped
+
+    -   The two datasets being joined are expr_t and metadata
+
+    -   The join_by option specifies that these columns should be matched even though they have different names, in this case, sample_id for the expr_t object and sample_coreillID for the metadata object
+
+## Importing Reference Data
+
+Now that our expression data and metadata have been joined, we can extract just our gene of interest for the actual plot. We see that our gene columns correspond to the Ensembl IDs. To determine which Ensembl ID corresponds to our gene name of interest, we can retrieve the annotation information from the publicly available Gencode GTF file. Once we identify the Ensembl ID that matches our gene of interest, we can extract the expression data for all samples. First, let's fetch the gene annotation file (gtf) from Gencode.
+
+```{bash}
+wget -q https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_48/gencode.v48.basic.annotation.gtf.gz
+gunzip gencode.v48.basic.annotation.gtf.gz
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `wget`: A command-line tool to download files from the web
+
+    -   `-q`: The option for “quiet mode” suppresses most output (no progress bar, no status)
+
+-   `https://...` : The URL to the file. In this case, it’s a compressed GTF annotation file from GENCODE release 48.
+
+-   `gunzip`: Decompresses the file that was compressed with gzip.
+
+Now let's read the gtf annotation file into an R object. We will use the import function from the [rtracklayer](https://bioconductor.org/packages/devel/bioc/html/rtracklayer.html) package, which is specifically for manipulating annotation tracks in various formats.
+
+```{r}
+gtf <- rtracklayer::import("gencode.v48.basic.annotation.gtf")
+gtf_df <- as.data.frame(gtf)
+gtf_df
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `gtf_df <-` : The data will be stored in the object called gtf_df (where df is short for data frame)
+
+-   `rtracklayer::import("gencode.v48.basic.annotation.gtf")`
+
+    -   rtracklayer: The specific R/Bioconductor package we will use the function from
+
+    -   import(): A function from rtracklayer that reads in a file and returns a GRanges object.
+
+    -   ("gencode.v48.basic.annotation.gtf"): The file we are importing
+
+-   `as.data.frame(gtf)` : Converts the gtf object into a standard data frame
+
+Now we can extract the row with the gene of interest and its corresponding Ensemble ID.
+
+```{r}
+goi <-  filter(gtf_df, gene_name == "GSTP1" , type == "gene")
+goi
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `goi <-` : The data will be stored in the object called goi (short for “gene of interest”)
+
+-   `gtf_df` : This is our starting data frame
+
+-   `filter(gft_df, gene_name == "GSTP1", type == "gene")`: The filter function from dplyr keeps only rows in the object `gft_df` that satisfy the given conditions.
+
+    -   Here, there are two conditions:
+        1.  `gene_name` == "GSTP1" : keep only rows where the gene_name column is exactly "GSTP1".
+
+        2.  `type == "gene"` : keep only rows where the type column is "gene".
+
+## Extracting GSTP1 Counts
+
+Now we can filter the expression for just the gene of interest, GSTP1, using the gene ID from the gencode v38 annotation. We will want to retain all of our sample metadata as well.
+
+```{r}
+GSTP1_counts <- expr_meta %>%
+  select(
+    counts=any_of(goi$gene_id),
+    SRA_accession:RIN                 
+  )
+head(GSTP1_counts)
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `GSTP1_counts <-` : The data will be stored in the object called GSTP1
+
+-   `expr_meta`:This is our starting data frame
+
+-   `%>%` : This is the pipe operator. It passes the data frame on the left (expr_meta) into the function on the right
+
+-   **`select()`** : This is a dplyr function used to keep or drop columns using their names and types. The following columns are what we are selecting into a new data frame:
+
+    -   **`counts=any_of(goi$gene_id)`** : labels the column name "counts" and then safely selects columns that match the gene IDs found in the gene_id column of the goi object, ignoring any that don't exist
+
+    -   **`SRA_accession:RIN`**: Selects all consecutive columns from `SRA_accession` through `RIN`. This includes metadata
+
+## Importing Variants
+
+Now that we have prepared our count data for GSTP1, we need to get the variant data. As mentioned in the Goal, the data from this project is the 1000 genomes. These samples have already been previously genotyped, and that data is publicly available for download through [ftp](https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/). This bucket is set for requester pay, meaning the person requesting the data is responsible for the download cost. We will need to specify our billing project to retrieve it from the bucket and pull it into R.
+
+```{bash}
+gcloud storage cp 'gs://fc-2ee2ca2a-a140-48a1-b793-e27badb7945d/high_coverage_3202_samples/1kGP_high_coverage_Illumina.chr11.filtered.SNV_INDEL_SV_phased_panel.vcf.gz' 1kGP_chr11.vcf.gz --billing-project="terra-53d393c7"
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `gcloud`: The command-line tool for Google Cloud Platform
+
+-   `storage`: Specifies that you are interacting with a Google Cloud Storage Bucket
+
+-   `cp`: The subcommand copy is used to copy the file
+
+-   `'gs://...':` This is the source file path
+
+-   `1kGP_chr11.vcf.gz`: Use the current local directory to write the file with this new name
+
+-   `--billing-project="add your Google Project ID here"`. You can find this in your workspace information, the ID will start with terra-
+
+Another way to retrieve the data is to pull it directly from the 1000 Genomes public ftp site.
+
+```{bash}
+# wget https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/1kGP_high_coverage_Illumina.chr11.filtered.SNV_INDEL_SV_phased_panel.vcf.gz.tbi -O 1kGP_chr11.vcf.gz.tbi
+# wget https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/1kGP_high_coverage_Illumina.chr11.filtered.SNV_INDEL_SV_phased_panel.vcf.gz -O 1kGP_chr11.vcf.gz
+```
+
+The figure is labeled "rs115070172". Variant calling will provide the chromosome and location, but additional annotation steps are required to add other information, such as rs numbers. rs numbers are unique identifiers for specific locations in the human genome, known as single-nucleotide polymorphisms (SNPs). To extract the SNP of interest from the vcf file, we need to locate rs115070172 using the NCBI SNP lookup [site](#0). The location in the GRCh38 build is 11:67559635. We can subset the vcf for just this location using bcftools (either as a bash code chunk or within the Anvil Galaxy environment).
+
+```{bash}
+#Need to create an index of the vcf file. This step is not needed if you pulled it directly from the ftp site already
+miniforge3/bin/bcftools index 1kGP_chr11.vcf.gz
+```
+
+```{bash}
+miniforge3/bin/bcftools view -r chr11:67559635 1kGP_chr11.vcf.gz > subset_1kGP.vcf
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `miniforge3/bin/bcftools`: This specifies the path to the bcftools executable
+
+-   `veiw:` The view subcommand of bcftools is used to filter, subset, or convert vcf/BCF files
+
+-   `-r chr11:67559635` r is the region option and specifies what region of the chromosome we want to view (or extract)
+
+-   `1kGP_chr11.vcf.gz` : Our input file
+
+-   `> subset_1kGP.vcf` : The \> operator redirects the output to a new file called subset_1kGP.vcf
+
+Once we have extracted just the variant calls from rs115070172, we can create an R object from this file.
+
+```{r}
+vcf_rs <- read.vcfR("subset_1kGP.vcf")
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `vcf_rs <-` : The data will be stored in the object called vcf_rs
+
+-   `read.vcfR("subset_1kGP.vcf")` : The function read.vcfR is from the vcfR packages, specifically designed to work with vcf data. It will read in the file subset_1kGP.vcf
+
+## Combining variants and expression
+
+Now that both our expression/metadata object and our vcf data only contain our gene of interest, we can join them into a single table. We can also combine the phased C\|T and T\|C into a single unphased group.
+
+```{r}
+expr_rs <- inner_join(extract_gt_tidy(vcf_rs), GSTP1_counts, by = join_by(Indiv == sample_kgpID)) %>%
+  mutate(unphase_gts = 
+           case_when(gt_GT_alleles == "C|C" ~ "C/C",
+                     gt_GT_alleles == "C|T" ~ "C/T",
+                     gt_GT_alleles == "T|C" ~ "C/T",
+                     gt_GT_alleles == "T|T" ~ "T/T"))
+expr_rs
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `expr_rs <-` : The data will be stored in the object called expr_rs
+
+-   `inner_join(extract_gt_tidy(vcf_rs), GSTP1_counts, join_by(Indiv == sample_kgpID))` : joins the extracted and tidy vcf_rs object extract_gt_tidy(vcf_rs) with the expr_rs using Indiv from the vcf_rs object and sample_kgpID for the GSTP1_counts object
+
+-   `%>%` : This is the pipe operator. It passes the output from the join to become the input for the mutate function
+
+-   `mutate(unphase_gts`: The mutate function is part of the dplyr package and adds a new column unphased_gts to the data frame
+
+-   `case_when`: The case_when function creates new values in the unphased_gts column depending on the conditions
+
+    -   `gt_GT_alleles == "C|C" ~ "C/C"`: if gt_GT_alleles equals C\|C assign the value C/C in the unphased_gts column
+
+        or
+
+    -   `gt_GT_alleles == "C|T" ~ "C/T"`: if gt_GT_alleles equals C\|T assign the value C/T in the unphased_gts column
+
+        or
+
+    -   `gt_GT_alleles == "T|C" ~ "C/T"`: if gt_GT_alleles equals T\|C assign the value C/T in the unphased_gts column
+
+        or
+
+    -   `gt_GT_alleles == "T|T" ~ "T/T")`: if gt_GT_alleles equals T\|T assign the value T/T in the unphased_gts column
+
+-   `expr_rs`: prints the output table we have just created
+
+Now we can count the number of samples that fall into each genotype in the joined dataset.
+
+```{r}
+geno_counts <- expr_rs %>% 
+  group_by(unphase_gts) %>% 
+  summarize(genotype_count = n())
+geno_counts
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `geno_counts <-`: The data will be stored in the object called geno_counts
+
+-   `expr_rs %>%` : We will take the `expr_rs` object and pipe (`%>%`) or feed it to the next function
+
+-   `group_by(unphase_gts)` : We will use the `group_by` function (found in the dplyr package) to group our data based on the categories found in the geno column.
+
+-   `%>%`: The pipe operator (`%>%`) passes this output into the next function
+
+-   `summarize()`: The summarize function (found in the dplyr package) creates a new summary table, one row per group.
+
+-   `genotype_count = n()` : creates a new column called genotype_count with the count values (using `n()`) for each grouping.
+
+-   `geno_counts`: prints the output table we have just created
+
+Now we can combine the expression/metadata object with genotype frequency information. We will also create informative labels that display both the genotype and the number of samples with each genotype. The resulting dataset links each sample's gene expression level to their genotype, with labels like "AA\\n(n=45)" that display the genotype and sample count for cleaner visualization in plots.
+
+```{r}
+expr_rs_geno_counts <- expr_rs %>% inner_join(geno_counts, by = "unphase_gts") %>%
+  mutate(genotypeInfo = paste0(unphase_gts, "\n", "(n=", genotype_count, ")"))
+expr_rs_geno_counts
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `expr_rs_geno_counts <-` : The data will be stored in the object called expr_rs_geno_counts
+
+-   `expr_rs %>%` : We will take the `expr_rs` object and pipe (`%>%`) or feed it to the next function
+
+-   `inner_join(geno_counts, by = "unphase_gts")` : joins the `expr_rs` object with the `geno_counts` object by their shared `"unphase_gts"` column, keeping only those rows that have IDs shared by both objects (inner).
+
+-   `%>%`: The pipe operator (`%>%`) passes this output into the next function
+
+-   `mutate(genotypeInfo`: The mutate function is part of the dplyr package and adds a new column `genotypeInfo` to the data frame
+
+-   `paste0(unphase_gts, "\n", "(n=", genotype_count, ")"))`: Concatenates strings with no spaces. For each row, it builds a label string with the `unphase_gts` information, then the `"\n"` creates a new line. In the following line in parentheses, there will be `n=genotype_count`
+
+## Visualize
+
+Now that we have finished the final touches on our data cleaning process, we can plot the data using a violin and an overlaid boxplot, with log2 counts on the y-axis. We will also attempt to make the plot aesthetics similar.
+
+```{r}
+expr_rs_geno_counts %>%
+  ggplot(aes(x = genotypeInfo,
+             y = log2(counts))) +
+  geom_violin(fill = "deepskyblue4", alpha=0.2) +
+  geom_boxplot(width=0.1, color="grey", alpha=0.2) +
+  theme_classic() +
+  xlab("rs115070172 genotype") + 
+  ylab("log2(GSTP1 counts)") + facet_wrap(~population)
+
+```
+
+[*Breaking down the code*]{.underline}
+
+-   `expr_rs_geno_counts %>%` : We will take the `expr_rs_geno_counts` object and pipe (`%>%`) or feed it to the next function
+
+-   `ggplot(`: This function is for plotting and is from the [ggplot2](https://ggplot2.tidyverse.org/) package found in tidyverse.
+
+    -   `aes()` defines the aesthetic mappings
+
+    -   `x = genotypeInfo`: genotype categories on the x-axis
+
+    -   `y = log2(counts)`: log2-transformed expression counts on the y-axis
+
+-   `geom_violin`: Adds a violin plot showing the distribution shape for each genotype
+
+    -   `fill = "deepskyblue4"`: Fills violins with dark blue color
+
+    -   `alpha = 0.2`: Makes them 20% opaque
+
+-   `geom_boxplot`: Adds a box plot showing the distribution shape for each genotype
+
+    -   width = 0.1: Makes boxplots very narrow
+
+    -   color="grey": Outlines the boxes in grey color
+
+    -   alpha = 0.2: Makes them 20% opaque
+
+-   `theme_classic()`: applies a clean theme with minimal elements
+
+-   `xlab("rs115070172 genotype")` : Customize the x-axis label to the text provided
+
+-   `ylab("log2(GSTP1 counts)")` : Customize the y-axis label to the text provided
+
+# Figure 5D
+
+The figure caption says:
+
+> Expression of *GSTP1*, stratified by population label (PEL versus non-PEL). Sample sizes describe the number of MAGE samples in each population category.
+
+On the y-axis, we see the log2 normalized counts for the GSTP1 gene, so we will need the expression counts file. For the x-axis, the data was binned by PEL (Peruvian population) versus non-PEL (other global populations), so we will need to utilize our population metadata.
+
+## Extract the Peruvian Population
+
+We already have our population information in our expr_rs object. We need to create a new column to indicate whether a sample is Peruvian or not. We can use a mutate function with an ifelse statement to create a new column that will indicate whether the sample is Peruvian or not.
+
+```{r}
+
+expr_rs_geno_counts_peru <- expr_rs_geno_counts %>% mutate(is_peru=dplyr::if_else(population == 'PEL',TRUE,FALSE))
+expr_rs_geno_counts_peru %>%
+  ggplot(aes(x = is_peru,
+             y = log2(counts))) +
+  geom_violin(fill = "deepskyblue4", alpha=0.2) +
+  geom_boxplot(width=0.1, color="grey", alpha=0.2) +
+  theme_classic() +
+  xlab("Peruvian Ancestry") + 
+  ylab("log2(GSTP1 counts)")
+
+```
+
+## Visualize
+
+To reproduce Figure 5D, we can use a code chunk very similar to that of 5C, except we will be using the new column information about the Peruvian population for our x-axis.
+
+```         
+```
+
+# Another eQTL
+
+Another identified eQTL was found with GSTP1 and rs7927381. See if you can create an overlapping box/violin plot similar to what we did in 5C for this eQTL.
+
+First, we will need to find the location of rs7927381 and then extract that information from the vcf using bcftools, as before, using the bash script. This is 11:67579272 in grch38
+
+```{bash}
+miniforge3/bin/bcftools view -r chr11:67579272 1kGP_chr11.vcf.gz > subset_2_1kGP.vcf
+```
+
+We will then create a new R object for this file.
+
+```{r}
+vcf_rs_2 <- read.vcfR("subset_2_1kGP.vcf")
+
+```
+
+Then we can combine the GSTP1 expression/metadata object with this new vcf. The alleles present are the same as in the previous example, so we can unphase them in the same way.
+
+```{r}
+expr_rs_2 <- inner_join(extract_gt_tidy(vcf_rs_2), GSTP1_counts, by = join_by(Indiv == sample_kgpID)) %>%
+  mutate(unphase_gts = 
+           case_when(gt_GT_alleles == "C|C" ~ "C/C",
+                     gt_GT_alleles == "C|T" ~ "C/T",
+                     gt_GT_alleles == "T|C" ~ "C/T",
+                     gt_GT_alleles == "T|T" ~ "T/T")) 
+expr_rs_2 <- expr_rs_2 %>% group_by(unphase_gts,continentalGroup,sex) %>% filter(n()>25)
+
+```
+
+AVOCADO
+
+Now we can count number of samples that fall into each genotype in the joined dataset.
+
+```{r}
+geno_counts_2 <- expr_rs_2 %>% 
+  group_by(unphase_gts) %>% 
+  summarize(genotype_count = n())
+geno_counts_2
+
+expr_rs_geno_counts_2 <- expr_rs_2 %>% inner_join(geno_counts_2, by = "unphase_gts") %>%
+  mutate(genotypeInfo = paste0(unphase_gts, "\n", "(n=", genotype_count, ")"))
+expr_rs_geno_counts_2
+
+expr_rs_geno_counts_2 %>%
+  ggplot(aes(x = genotypeInfo,
+             y = log2(counts))) +
+  geom_violin(fill = "deepskyblue4", alpha=0.2) +
+  geom_boxplot(width=0.1, color="grey", alpha=0.2) + geom_beeswarm(alpha=0.2,side=1, corral="random") +
+  theme_classic() +
+  xlab("rs79273812 genotype") + 
+  ylab("log2(GSTP1 counts)") + facet_grid(rows=vars(continentalGroup),cols=vars(sex))
+
+```
+
+Finally, we can combine the expression/metadata object with genotype frequency information. As previously, we will also create informative labels that display both the genotype and the number of samples with each genotype.
+
+```{r}
+
+```
+
+Finally, we can visualize this data in a combo boxplot/violin plot as we did before. Looking at genotype versus expression for this new SNP.
+
+```{r}
+
+```
+
+# Additional plot ideas
+
+We could replot any of the above plots, breaking them down further by each population or continental group, using the facet_wrap function or other methods.
+
+```{r}
+expr_rs_geno_counts %>%
+  ggplot(aes(x = genotypeInfo,
+             y = log2(counts))) +
+  geom_violin(fill = "deepskyblue4", alpha=0.2) +
+  geom_boxplot(width=0.1, color="grey", alpha=0.2) +
+  theme_classic() +
+  xlab("rs115070172 genotype") + 
+  ylab("log2(GSTP1 counts)") + facet_wrap(~sex)
+
+# Second snp split by male/female
+
+```
+
+```{r}
+
+```
+
+We could also plot the percentage of samples that have each genotype for either eQTL.
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+We could also look at the expression of GSTP1 in males versus females.
+
+```{r}
+
+```
+
+```{r}
+
+```
+
+# Other Publication Figures
+
+Figure 1B can be replicated using the file: MAGE_Geuvadis_GTEx_AFGR.top_PCs.txt.
+
+```{r}
+
+```
+
+In the mage github repository, there is a folder called "[figure_generation](https://github.com/mccoy-lab/MAGE/tree/main/figure_generation "figure_generation")". This may help you get started in replicating other figures.
+
+```{r}
+
+```
+
+# Document software
+
+```{r}
+sessionInfo()
+```
